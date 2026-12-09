@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cheaper Gradient Sync on Consumer GPUs</title>
+<meta name="description" content="Team 22, CS3.406 Programming AI Accelerators: faster GPT-2 training on four PCIe-only RTX 2080 Ti GPUs.">
+<style>
+  :root {
+    --bg: #ffffff;
+    --ink: #1f2328;
+    --muted: #59636e;
+    --line: #d8dee4;
+    --panel: #f4f6fa;
+    --accent: #1f6feb;
+    --accent-2: #9a5b00;
+    --good: #1a7f37;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 900px; margin: 0 auto; padding: 56px 20px 80px; }
+  h1 { font-size: clamp(30px, 5vw, 46px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.01em; }
+  .byline { color: var(--muted); font-size: 18px; margin: 0 0 28px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 36px; }
+  .btn {
+    display: inline-block; padding: 10px 24px; border-radius: 999px; font-weight: 600; text-decoration: none;
+    border: 2px solid var(--accent); color: var(--accent);
+  }
+  .btn.slides { border: 2px dashed var(--accent-2); color: var(--accent-2); }
+  .btn:hover { background: var(--panel); }
+  .tldr {
+    background: var(--panel); border-left: 5px solid var(--accent); border-radius: 10px;
+    padding: 20px 26px; margin: 0 0 40px;
+  }
+  .tldr p { margin: 0 0 10px; }
+  .tldr p:last-child { margin-bottom: 0; }
+  h2 { font-size: 30px; margin: 48px 0 16px; padding-top: 28px; border-top: 1px solid var(--line); }
+  h3 { font-size: 20px; margin: 32px 0 8px; }
+  figure { margin: 22px 0 26px; }
+  figure img { width: 100%; height: auto; border-radius: 10px; display: block; }
+  figcaption { color: var(--muted); font-size: 14.5px; margin-top: 8px; }
+  .table-wrap { overflow-x: auto; margin: 18px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 15.5px; }
+  th, td { padding: 9px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.best td { background: #e8f5ec; font-weight: 600; }
+  .good { color: var(--good); }
+  ul { padding-left: 22px; }
+  li { margin: 6px 0; }
+  code { background: var(--panel); padding: 1px 6px; border-radius: 5px; font-size: 0.9em; }
+  a { color: var(--accent); }
+  footer { color: var(--muted); font-size: 14px; margin-top: 56px; border-top: 1px solid var(--line); padding-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Cheaper Gradient Sync on Consumer GPUs</h1>
+<p class="byline">Team 22 · CS3.406 Programming AI Accelerators<br>
+Aditya R Shankar (2023111030) · Aditya Dasari (2023101051) · Sudarshan Nikhil (2023101094)</p>
+
+<div class="buttons">
+  <a class="btn slides" href="team22_slides.pdf#toolbar=0" target="_blank" rel="noopener">Presentation slides</a>
+  <a class="btn" href="https://github.com/ad1tya2/gradsync-pcie" target="_blank" rel="noopener">Code on GitHub</a>
+</div>
+
+<div class="tldr">
+  <p><strong>Short version.</strong> We train GPT-2 on four RTX 2080 Ti cards that are joined only by PCIe, with no
+  direct GPU-to-GPU link. Here, syncing data between GPUs, not compute, sets the pace.</p>
+  <p>Moving the same bytes along a different route never beat NCCL, the standard library. What worked was sending
+  <strong>fewer bytes, at the right time</strong>: sharding, sending only the <em>change</em> to the weights in int8
+  or int4, int8 gradients, and one fix for a silent 2× slowdown inside NCCL.</p>
+  <p>Measured in one job on one node, a training step is <strong>50% faster at 350M parameters</strong>
+  (356 → 178 ms) and <strong>68% faster at 774M</strong> (1121 → 358 ms, 3.1×). With learning-rate warmup and cosine
+  decay, the validation loss is unchanged.</p>
+</div>
+
+<h2>1. The problem</h2>
+<p>Most distributed-training advice assumes datacenter GPUs with NVLink and plenty of memory. Many people train on
+<strong>commodity GPUs</strong> instead. Our node has four RTX 2080 Ti (11 GB each), each on its own PCIe link. No GPU
+can read another's memory, so NCCL passes every byte through host memory, and it crosses PCIe twice.</p>
+<figure>
+  <img src="img/f01_topology.png" alt="Node topology: two CPU sockets joined by QPI, each with host memory and two RTX 2080 Ti GPUs on PCIe; data from GPU 0 to GPU 3 is written to host memory and read back over PCIe">
+  <figcaption>No GPU can reach another directly. Each ring hop goes GPU → host memory → GPU.</figcaption>
+</figure>
+<p>On cards this small, <strong>memory caps the batch</strong>. Standard data parallelism (PyTorch DDP) fits only 2
+sequences per GPU at 350M and doesn't fit 774M at all. With so little compute per step, there is little to hide
+communication behind: stock DDP spends <strong>over 40% of every step</strong> waiting for gradients to sync. On this
+hardware a larger batch isn't an option, so the small-batch case is the one we set out to make fast.</p>
+
+<h2>2. What we did</h2>
+
+<h3>New routes for the same bytes (did not help)</h3>
+<p>We first tried to beat NCCL by moving gradients another way: GPU copy engines, summing on the CPU, splitting one
+bucket across routes, and writing straight from the matrix multiply. None was faster. NCCL already uses about
+<strong>81% of the PCIe link</strong>, so there was little left to gain by rerouting.</p>
+
+<h3>Tail split: send at the right time</h3>
+<p>GPT-2 ties its input embedding to its output layer, so one large weight gets gradient from both ends of the
+network. Stock DDP waits for both parts and sends a 150 MB bucket after backward ends. We split it. The output-layer
+part is sent as soon as it's ready, at the start of backward. For the input part we send only the rows of tokens
+that are actually in the batch (12.5 MB). The sync left after backward halves.</p>
+<figure>
+  <img src="img/f05a_tail_idea.png" alt="Stock DDP sends a 150 MB last bucket after backward (37.9 ms of sync after backward); tail split sends the output-layer part first and only 12.5 MB of token rows at the end (18.7 ms)">
+  <figcaption>GPT-2 124M: sync after backward 37.9 → 18.7 ms.</figcaption>
+</figure>
+
+<h3>ZeRO-2 sharding, plus one fix</h3>
+<p>We moved to ZeRO-2 on PyTorch FSDP2: each GPU keeps a quarter of the optimizer state and receives only its
+quarter of each gradient. That saves about 4 GB per GPU at 350M and makes 774M fit. Profiling showed tail split's
+early send was <em>blocking</em> compute under FSDP2, because it queued in front of FSDP's own gradient transfers.
+Giving it its own NCCL communicator halved the exposed communication (52 → 26 ms per step) and made the step
+8.6% faster.</p>
+
+<h3>dz: send weight changes, not weights</h3>
+<p>In ZeRO-2 every GPU re-downloads the full updated weights every step (fp16, 2 bytes per parameter). In dz, every
+GPU keeps its own fp16 copy of the model, and each GPU sends only the <strong>change</strong> to its quarter,
+compressed to int8 (about 1 byte per parameter). Whatever int8 can't represent is carried into the next step (error
+feedback), so the copies never drift. They stay bit-for-bit identical on all GPUs, checked with checksums.</p>
+<figure>
+  <img src="img/f15_dz_idea.png" alt="dz: each GPU computes delta = fp32 master minus fp16 replica for its shard, encodes it as int8 with one scale per 128 values, and all-gathers it; every GPU adds the decoded delta to its replica">
+  <figcaption>The all-gathers start right after the optimizer and run under the next forward pass.</figcaption>
+</figure>
+<p>At 774M this almost removes the time compute spends waiting on the link:</p>
+<figure>
+  <img src="img/f20_timelines_774M.png" alt="Profiled 774M training steps: stock FSDP2 1058 ms with 613 ms of compute idle waiting on the link; ZeRO-2 485 ms with 113 ms; dz 391 ms with 29 ms">
+  <figcaption>One profiled step each at 774M. Orange: the link is busy while compute is idle.</figcaption>
+</figure>
+
+<h3>Even fewer bytes: int8 gradients and int4 deltas (g8b4)</h3>
+<p>We also compress gradients to int8 and the weight changes to int4. That cuts traffic from 4.0 to 1.56 bytes per
+parameter per step.</p>
+<figure>
+  <img src="img/f30_g8b4.png" alt="int8 gradients sent by all-to-all and summed by one fused kernel; int4 weight deltas all-gathered; bytes per parameter per step: ZeRO-2 4.00, dz 3.03, g8 2.06, g8b4 1.56; 774M step time dz 401.8, g8 373.9, g8b4 357.9 ms">
+</figure>
+
+<h3>A silent 2× slowdown inside NCCL</h3>
+<p>Compressed data has odd sizes. NCCL copies in fast 16-byte chunks only if every buffer address is a multiple of
+16 bytes. Otherwise it falls back to copying <strong>one byte at a time</strong>, which costs 1.6–2.1× per transfer,
+and it gives no warning. Padding each chunk to 16 bytes fixes it.</p>
+<figure>
+  <img src="img/f31_align.png" alt="Unpadded chunks of 16n+4 bytes put 3 of 4 peers on 1-byte copies; padding each chunk to 16 bytes keeps every peer on 16-byte copies">
+  <figcaption>int8 gradients at 774M: −5.4% padded, −1.4% unpadded.</figcaption>
+</figure>
+
+<h2>3. Results</h2>
+<p>We re-measured every configuration in <strong>one job on one node</strong>, 3 rounds each. In every round, each
+configuration in the list was faster than the one before it.</p>
+<figure>
+  <img src="img/ladder.png" alt="Step time per configuration. 350M: stock DDP 356, fp16 hook 285, DDP best 262, ZeRO-2 245, plus tail split 223, dz 200, g8 186, g8b4 178 ms. 774M: stock FSDP2 1121, ZeRO-2 491, dz 402, g8 374, g8b4 358 ms; DDP out of memory">
+</figure>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Configuration</th><th class="num">350M (ms)</th><th class="num">774M (ms)</th></tr></thead>
+  <tbody>
+    <tr><td>Stock baseline (DDP at 350M, FSDP2 at 774M)</td><td class="num">356.5</td><td class="num">1121.0</td></tr>
+    <tr><td>DDP, fp16 gradients</td><td class="num">285.2</td><td class="num">does not fit</td></tr>
+    <tr><td>ZeRO-2 (FSDP2, fp16)</td><td class="num">244.9</td><td class="num">491.1</td></tr>
+    <tr><td>+ tail split, head on own communicator</td><td class="num">223.4</td><td class="num">—</td></tr>
+    <tr><td>dz, int8 weight deltas</td><td class="num">199.7</td><td class="num">401.8</td></tr>
+    <tr><td>g8, + int8 gradients</td><td class="num">186.3</td><td class="num">373.9</td></tr>
+    <tr class="best"><td>g8b4, + int4 weight deltas</td><td class="num">177.7 <span class="good">(−50%)</span></td><td class="num">357.9 <span class="good">(−68%)</span></td></tr>
+  </tbody>
+</table>
+</div>
+<p><strong>Training quality.</strong> With learning-rate warmup and cosine decay, int8 gradients and int4 deltas move
+validation loss by no more than ±0.003 (350M, 5 seeds). At 774M, dz is also 1.37–1.66× faster than DeepSpeed's
+ZeRO-2, ZeRO-3 and ZeRO++ on the same node.</p>
+
+<h2>4. Take-aways</h2>
+<ul>
+  <li><strong>On PCIe-only GPUs, send fewer bytes instead of looking for a faster path.</strong> NCCL already uses
+  most of the link.</li>
+  <li><strong>When you send matters as much as what you send.</strong> Tail split and the separate communicator
+  helped only by moving work off the critical path.</li>
+  <li><strong>Hidden communication isn't free.</strong> Even a fully overlapped transfer slows the compute kernels
+  running beside it.</li>
+  <li><strong>Small details are worth a lot.</strong> 16-byte buffer alignment and a short warmup each decided
+  whether a technique worked.</li>
+</ul>
+
+<h2>5. Limitations and next steps</h2>
+<ul>
+  <li>dz keeps a full fp16 copy of the model on every GPU, trading memory for bandwidth. At 1.5B parameters that
+  copy no longer fits comfortably in 11 GB, and plain ZeRO wins. Shrinking dz's memory is the main next step.</li>
+  <li>Gains are largest at small batches. With gradient accumulation dz still helps (−28% vs ZeRO-2 at 774M with 4
+  accumulation steps), but the gain shrinks as compute per step grows.</li>
+  <li>One node type (4× RTX 2080 Ti). Longer runs, more seeds and other GPUs are future work.</li>
+</ul>
+
+<footer>
+  Code:
+  <a href="https://github.com/ad1tya2/gradsync-pcie" target="_blank" rel="noopener">github.com/ad1tya2/gradsync-pcie</a>
+  (<code>train/</code> training harness, ZeRO-2 and dz · <code>reorder/</code> tail split · <code>bench/</code> microbenchmarks).
+</footer>
+
+</main>
+</body>
+</html>
