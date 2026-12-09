@@ -1,0 +1,33 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+build/
+*.so
+*.o
+
+# Fetched by scripts/get_cutlass.sh
+third_party/
+
+# Per-run state written by slurm/common.sh
+SYNCED_COMMIT
+logs/
+
+# Large artifacts: weights, traces, tensors, datasets
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.npy
+*.npz
+*.nsys-rep
+*.qdrep
+*.ncu-rep
+*.sqlite
+data/
+datasets/
+checkpoints/
+
+# Job outputs written by slurm/common.sh
+results/
